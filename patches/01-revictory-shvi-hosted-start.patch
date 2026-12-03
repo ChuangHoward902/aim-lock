@@ -1,0 +1,957 @@
+From 736c5b53a78ac2cbf005cf0fea34e1413a558850 Mon Sep 17 00:00:00 2001
+From: ChuangHoward902 <ChuangHoward902@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:40:28 +0800
+Subject: [PATCH] Port ScriptHook VI hosted start and steering wheel support
+
+---
+ apps/victory/src/main.rs                    |   2 +
+ apps/victory/src/run.rs                     |   9 +
+ apps/victory/src/scripthook_host.rs         | 118 ++++
+ crates/victory-hle/Cargo.toml               |   2 +
+ crates/victory-hle/src/modules/gameinput.rs | 713 ++++++++++++++++++++
+ 5 files changed, 844 insertions(+)
+ create mode 100644 apps/victory/src/scripthook_host.rs
+
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index fd53312..71bd1f9 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -11,6 +11,8 @@ mod launcher;
+ mod replay;
+ mod rpf_scan;
+ mod run;
++#[cfg(windows)]
++mod scripthook_host;
+ mod shader;
+ mod translate;
+ #[cfg(windows)]
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 3947a38..a709a46 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -474,6 +474,15 @@ pub fn run(
+         println!("not executing (pass --execute to start the title)");
+         return Ok(());
+     }
++    // VIctoryTrainer: ScriptHook VI's hosted start (off unless VICTORY_SCRIPTHOOK=1),
++    // once the title is mapped and bound and before any of its code runs.
++    #[cfg(windows)]
++    crate::scripthook_host::start(
++        title_dir,
++        image.base(),
++        image.info().size_of_image as u64,
++        image.info().timestamp,
++    );
+     victory_loader::report_crashes();
+     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+diff --git a/apps/victory/src/scripthook_host.rs b/apps/victory/src/scripthook_host.rs
+new file mode 100644
+index 0000000..9578482
+--- /dev/null
++++ b/apps/victory/src/scripthook_host.rs
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++use std::ffi::c_void;
++use std::os::windows::ffi::OsStrExt;
++use std::path::{Path, PathBuf};
++
++const SUPPORTED_TIMESTAMP: u32 = 1_794_606_036;
++const DLL_LOAD_DIR_AND_DEFAULT_DIRS: u32 = 0x1100;
++
++#[repr(C)]
++struct TitleInfo {
++    struct_size: u32,
++    version: u32,
++    image_base: *mut c_void,
++    image_size: u64,
++    exe_path: *const u16,
++}
++
++const _: () = assert!(std::mem::size_of::<TitleInfo>() == 32);
++type HostedStart = unsafe extern "C" fn(*const TitleInfo) -> i32;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
++    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
++    fn FreeLibrary(module: *mut c_void) -> i32;
++}
++
++fn folder() -> std::io::Result<PathBuf> {
++    if let Some(dir) = std::env::var_os("VICTORY_SCRIPTHOOK_DIR").filter(|v| !v.is_empty()) {
++        return PathBuf::from(dir).canonicalize();
++    }
++    let exe = std::env::current_exe()?;
++    exe.with_file_name("..").join("scripthook").canonicalize()
++}
++
++fn wide(path: &Path) -> Vec<u16> {
++    path.as_os_str().encode_wide().chain([0]).collect()
++}
++
++/// Start the locally installed trainer core once the supported image is mapped
++/// and bound, before the title runs. When disabled, perform no filesystem work.
++pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
++    if std::env::var_os("VICTORY_SCRIPTHOOK").as_deref() != Some("1".as_ref()) {
++        return;
++    }
++    if timestamp != SUPPORTED_TIMESTAMP {
++        eprintln!("ScriptHook VI skipped: unsupported title timestamp {timestamp}.");
++        return;
++    }
++    let paths = || -> std::io::Result<_> {
++        let game = title_dir.canonicalize()?;
++        let root = folder()?;
++        let shvi = root.join("shvi").canonicalize()?;
++        let dll = shvi.join("shvi_core.dll").canonicalize()?;
++        if root.starts_with(&game) || !shvi.starts_with(&root) || !dll.starts_with(&shvi) {
++            return Err(std::io::Error::other(
++                "ScriptHook VI must be outside the game folder",
++            ));
++        }
++        Ok((root, dll))
++    };
++    let (root, dll) = match paths() {
++        Ok(paths) => paths,
++        Err(error) => {
++            eprintln!("ScriptHook VI skipped: {error}.");
++            return;
++        }
++    };
++
++    // SAFETY: the absolute path is nul-terminated and all loader arguments are valid.
++    let module = unsafe {
++        LoadLibraryExW(
++            wide(&dll).as_ptr(),
++            std::ptr::null_mut(),
++            DLL_LOAD_DIR_AND_DEFAULT_DIRS,
++        )
++    };
++    if module.is_null() {
++        eprintln!(
++            "ScriptHook VI could not load the local core: {}.",
++            std::io::Error::last_os_error()
++        );
++        return;
++    }
++    // SAFETY: this is a live module and the export name is a C string.
++    let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
++    if entry.is_null() {
++        // SAFETY: no exported function has been called and this is our loader reference.
++        unsafe { FreeLibrary(module) };
++        eprintln!("ScriptHook VI skipped: the local core has no hosted startup export.");
++        return;
++    }
++
++    // The fake title path selects the local shvi directory. Keep it for the
++    // life of the process, including any deferred initialization by the core.
++    let path = Box::leak(wide(&root.join("game_scarlett_master.exe")).into_boxed_slice());
++    let info = TitleInfo {
++        struct_size: std::mem::size_of::<TitleInfo>() as u32,
++        version: 1,
++        image_base: base as *mut c_void,
++        image_size: size,
++        exe_path: path.as_ptr(),
++    };
++    // SAFETY: the named export has the published hosted ABI. The caller keeps
++    // the bound image mapped throughout execution. Keep the loaded DLL alive
++    // because hosted startup may have started a worker or installed callbacks.
++    let result = unsafe { std::mem::transmute::<*mut c_void, HostedStart>(entry)(&info) };
++    if result == 0 {
++        eprintln!(
++            "ScriptHook VI accepted hosted startup. See the local shvi.log for initialization."
++        );
++    } else {
++        eprintln!(
++            "ScriptHook VI rejected hosted startup with code {result}. Continuing the title."
++        );
++    }
++}
+diff --git a/crates/victory-hle/Cargo.toml b/crates/victory-hle/Cargo.toml
+index 538a849..8d48393 100644
+--- a/crates/victory-hle/Cargo.toml
++++ b/crates/victory-hle/Cargo.toml
+@@ -21,6 +21,7 @@ windows-sys = { workspace = true, features = [
+     "Win32_Foundation",
+     "Win32_Globalization",
+     "Win32_Media",
++    "Win32_Media_Multimedia",
+     "Win32_Security",
+     "Win32_Security_Cryptography",
+     "Win32_Storage_FileSystem",
+@@ -37,6 +38,7 @@ windows-sys = { workspace = true, features = [
+     "Win32_UI_WindowsAndMessaging",
+ ] }
+ windows = { workspace = true, features = [
++    "Win32_Devices_HumanInterfaceDevice",
+     "Win32_Graphics_Direct3D12",
+     "Win32_Graphics_Dxgi_Common",
+ ] }
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index e9b2e4c..bc0faf2 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -298,6 +298,10 @@ trait Source: Send {
+     fn mouse_pad(&mut self, _active: bool) -> PadState {
+         PadState::default()
+     }
++    /// A steering wheel read as a pad (`VICTORY_WHEEL=1`), merged into the stand-in.
++    fn wheel_pad(&mut self) -> PadState {
++        PadState::default()
++    }
+ }
+ 
+ fn fallback(keys: &[KeyState]) -> PadState {
+@@ -327,6 +331,46 @@ fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
+     }
+ }
+ 
++/// A pad input by name, as `VICTORY_WHEEL_BUTTONS` takes them (`NONE` is 0:
++/// nothing; `LT` and `RT` are `u32::MAX` and `u32::MAX - 1`).
++fn pad_input(name: &str) -> Option<u32> {
++    Some(match name.trim().to_ascii_uppercase().as_str() {
++        "A" => A,
++        "B" => B,
++        "X" => X,
++        "Y" => Y,
++        "LB" => LEFT_SHOULDER,
++        "RB" => RIGHT_SHOULDER,
++        "LT" => u32::MAX,
++        "RT" => u32::MAX - 1,
++        "L3" | "LS" => LEFT_STICK,
++        "R3" | "RS" => RIGHT_STICK,
++        "DUP" => UP,
++        "DDOWN" => DOWN,
++        "DLEFT" => LEFT,
++        "DRIGHT" => RIGHT,
++        "MENU" | "START" => MENU,
++        "VIEW" | "BACK" => VIEW,
++        "NONE" => 0,
++        _ => return None,
++    })
++}
++
++/// Presses pad input `input` (`pad_input`) on `pad`.
++fn press(pad: &mut PadState, input: u32) {
++    match input {
++        u32::MAX => pad.left_trigger = 1.0,
++        x if x == u32::MAX - 1 => pad.right_trigger = 1.0,
++        bit => pad.buttons |= bit,
++    }
++}
++
++thread_local! {
++    /// The wheel's pad of this poll, from the host read to the state update
++    /// (both on the polling thread).
++    static WHEEL_PAD: std::cell::Cell<PadState> = std::cell::Cell::new(PadState::default());
++}
++
+ /// Two pads as one: buttons of both, and of each axis and trigger the one
+ /// pushed further.
+ fn merged(a: PadState, b: PadState) -> PadState {
+@@ -631,6 +675,10 @@ impl Hub {
+             let keys = if captured { Vec::new() } else { source.keys() };
+             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
+             let mouse = source.mouse_pad(stand_in_active && !captured);
++            // The wheel apart from the mouse; at rest while the overlay has
++            // the input.
++            let wheel = if captured { PadState::default() } else { source.wheel_pad() };
++            WHEEL_PAD.with(|w| w.set(wheel));
+             (pads, keys, mouse)
+         };
+         if let Some(bench) = crate::bench::pad_state() {
+@@ -703,6 +751,7 @@ impl State {
+         let now = now();
+         let mut events = std::mem::take(&mut self.pending);
+         let stand_in = merged(fallback(&keys), mouse);
++        let stand_in = merged(stand_in, WHEEL_PAD.with(|w| w.take()));
+         if one_pad {
+             let pad = pads.into_iter().flatten().fold(stand_in, merged);
+             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+@@ -1185,6 +1234,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
+         unsafe { *params }
+     };
+     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
++    // The wheel's force feedback takes the title's rumble too.
++    wheel::rumble(speed(low), speed(high));
+     let mut source = lock(&device.hub().source);
+     if one_pad {
+         // The one pad is every host pad.
+@@ -1511,6 +1562,13 @@ mod host {
+             unsafe { XInputSetState(slot as u32, &speeds) };
+         }
+ 
++        fn wheel_pad(&mut self) -> PadState {
++            if !focused() {
++                return PadState::default();
++            }
++            super::wheel::read()
++        }
++
+         fn mouse_pad(&mut self, active: bool) -> PadState {
+             if !gta_kbm() || !active {
+                 self.disarm_mouse(foreground_window(), "stand-in inactive");
+@@ -2298,3 +2356,658 @@ mod tests {
+         assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&true));
+     }
+ }
++
++/// A steering wheel (or any joystick) read through the system's joystick API
++/// (`joyGetPosEx`), as a pad: `VICTORY_WHEEL=1`.
++///
++/// - `VICTORY_WHEEL_ID`: the joystick's number (0-15); unset, the first there.
++/// - `VICTORY_WHEEL_STEER` (`X`), `VICTORY_WHEEL_THROTTLE` (`Y`),
++///   `VICTORY_WHEEL_BRAKE` (`Z`): an axis `X Y Z R U V`, with `-` after it
++///   when the pedal reads high at rest; `NONE` for none.
++/// - `VICTORY_WHEEL_GAIN` (`2.0`): the stick's travel per wheel turn (a wheel
++///   of 900 degrees at 2.0 reaches full lock at 450).
++/// - `VICTORY_WHEEL_BUTTONS` (`1=A,2=B,3=X,4=Y,5=RB,6=LB,7=VIEW,8=MENU`):
++///   wheel button number = pad input (`VICTORY_KEYMAP`'s names); the hat is
++///   the D-pad.
++/// - `VICTORY_WHEEL_PROBE=1`: every joystick's raw axes and buttons logged
++///   when they change, to find the axes.
++mod wheel {
++    use super::*;
++
++    #[derive(Clone, Copy, Debug, PartialEq)]
++    pub(super) struct Axis {
++        pub(super) index: usize,
++        pub(super) inverted: bool,
++    }
++
++    #[derive(Clone, Debug, PartialEq)]
++    pub(super) struct Config {
++        pub(super) id: Option<u32>,
++        pub(super) steer: Option<Axis>,
++        pub(super) throttle: Option<Axis>,
++        pub(super) brake: Option<Axis>,
++        pub(super) gain: f32,
++        /// Where the stick starts once the wheel leaves the centre: the
++        /// title's own dead zone ate the first part of every turn.
++        pub(super) anti_dead: f32,
++        pub(super) buttons: Vec<(u32, u32)>,
++    }
++
++    pub(super) fn parse_axis(spec: &str) -> Option<Axis> {
++        let spec = spec.trim().to_ascii_uppercase();
++        let (name, inverted) = match spec.strip_suffix('-') {
++            Some(n) => (n.trim().to_owned(), true),
++            None => (spec.clone(), false),
++        };
++        let index = ["X", "Y", "Z", "R", "U", "V"].iter().position(|a| *a == name)?;
++        Some(Axis { index, inverted })
++    }
++
++    pub(super) fn parse_buttons(spec: &str) -> Vec<(u32, u32)> {
++        spec.split(',')
++            .filter_map(|entry| {
++                let (n, input) = entry.split_once('=')?;
++                let n: u32 = n.trim().parse().ok().filter(|n| (1..=32).contains(n))?;
++                Some((n, pad_input(input)?))
++            })
++            .collect()
++    }
++
++    pub(super) fn config_from(get: impl Fn(&str) -> Option<String>) -> Config {
++        let axis = |name: &str, default: &str| parse_axis(&get(name).unwrap_or_else(|| default.to_owned()));
++        Config {
++            id: get("VICTORY_WHEEL_ID").and_then(|v| v.trim().parse().ok()).filter(|n| *n < 16),
++            steer: axis("VICTORY_WHEEL_STEER", "X"),
++            throttle: axis("VICTORY_WHEEL_THROTTLE", "Y"),
++            brake: axis("VICTORY_WHEEL_BRAKE", "Z"),
++            gain: get("VICTORY_WHEEL_GAIN")
++                .and_then(|v| v.trim().parse::<f32>().ok())
++                .filter(|g| g.is_finite())
++                .map_or(2.0, |g| g.clamp(0.5, 10.0)),
++            anti_dead: get("VICTORY_WHEEL_ANTIDEADZONE")
++                .and_then(|v| v.trim().parse::<f32>().ok())
++                .filter(|g| g.is_finite())
++                .map_or(0.2, |g| g.clamp(0.0, 0.6)),
++            buttons: parse_buttons(
++                &get("VICTORY_WHEEL_BUTTONS").unwrap_or_else(|| "1=A,2=B,3=X,4=Y,5=RB,6=LB,7=VIEW,8=MENU".to_owned()),
++            ),
++        }
++    }
++
++    /// Six raw axes (0..=65535), buttons (bit n-1 = button n) and the hat
++    /// (hundredths of a degree, 65535 centred) as one pad.
++    pub(super) fn to_pad(cfg: &Config, axes: [u32; 6], buttons: u32, hat: u32) -> PadState {
++        let unit = |a: Axis| {
++            let v = axes[a.index].min(65535) as f32 / 65535.0;
++            if a.inverted { 1.0 - v } else { v }
++        };
++        let mut pad = PadState::default();
++        if let Some(a) = cfg.steer {
++            let v = ((unit(a) * 2.0 - 1.0) * cfg.gain).clamp(-1.0, 1.0);
++            // Past a hair of centre (sensor noise), the stick jumps over the
++            // title's dead zone and the rest of the turn is spread above it.
++            pad.left_x = if v.abs() < 0.002 { 0.0 } else { v.signum() * (cfg.anti_dead + (1.0 - cfg.anti_dead) * v.abs()) };
++        }
++        if let Some(a) = cfg.throttle {
++            pad.right_trigger = unit(a).clamp(0.0, 1.0);
++        }
++        if let Some(a) = cfg.brake {
++            pad.left_trigger = unit(a).clamp(0.0, 1.0);
++        }
++        for &(n, input) in &cfg.buttons {
++            if input != 0 && buttons & (1 << (n - 1)) != 0 {
++                press(&mut pad, input);
++            }
++        }
++        if hat <= 36000 {
++            let d = hat / 100;
++            if d >= 315 || d <= 45 { pad.buttons |= UP; }
++            if (45..=135).contains(&d) { pad.buttons |= RIGHT; }
++            if (135..=225).contains(&d) { pad.buttons |= DOWN; }
++            if (225..=315).contains(&d) { pad.buttons |= LEFT; }
++        }
++        pad
++    }
++
++    #[cfg(windows)]
++    pub(super) fn read() -> PadState {
++        use std::sync::OnceLock;
++        use windows_sys::Win32::Media::Multimedia::{
++            JOYCAPSW, JOYINFOEX, joyGetDevCapsW, joyGetPosEx,
++        };
++        /// X, Y, Z, R, U, V, the hat and the buttons (not in windows-sys).
++        const JOY_RETURNALL: u32 = 0xFF;
++        static ON: OnceLock<bool> = OnceLock::new();
++        static PROBE: OnceLock<bool> = OnceLock::new();
++        static CFG: Mutex<Option<(Instant, Config)>> = Mutex::new(None);
++        static STATE: Mutex<(Option<u32>, Option<Instant>, [Option<([u32; 6], u32, u32)>; 16])> =
++            Mutex::new((None, None, [None; 16]));
++        let on = *ON.get_or_init(|| std::env::var("VICTORY_WHEEL").is_ok_and(|v| parse_env_flag(&v)));
++        let probe = *PROBE.get_or_init(|| std::env::var("VICTORY_WHEEL_PROBE").is_ok_and(|v| parse_env_flag(&v)));
++        if !on && !probe {
++            return PadState::default();
++        }
++        // Read again every 500 ms: an in-game menu (first_person_native, F5)
++        // changes these variables while the title runs.
++        let cfg = {
++            let mut slot = lock(&CFG);
++            let stale = slot.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(500));
++            if stale {
++                let c = config_from(|k| std::env::var(k).ok());
++                if slot.as_ref().is_none_or(|(_, old)| *old != c) {
++                    tracing::info!(?c, "steering wheel (VICTORY_WHEEL)");
++                }
++                *slot = Some((Instant::now(), c));
++            }
++            slot.as_ref().unwrap().1.clone()
++        };
++        let cfg = &cfg;
++        if on {
++            ffb::start();
++        }
++        let poll = |id: u32| -> Option<([u32; 6], u32, u32)> {
++            let mut info = JOYINFOEX { dwSize: size_of::<JOYINFOEX>() as u32, dwFlags: JOY_RETURNALL, ..unsafe { std::mem::zeroed() } };
++            // SAFETY: a sized JOYINFOEX of our own.
++            (unsafe { joyGetPosEx(id, &mut info) } == 0).then_some((
++                [info.dwXpos, info.dwYpos, info.dwZpos, info.dwRpos, info.dwUpos, info.dwVpos],
++                info.dwButtons,
++                info.dwPOV,
++            ))
++        };
++        let mut state = lock(&STATE);
++        if probe {
++            for id in 0..16u32 {
++                let now = poll(id);
++                let moved = match (now, state.2[id as usize]) {
++                    (Some((a, b, h)), Some((pa, pb, ph))) => {
++                        b != pb || h != ph || a.iter().zip(pa).any(|(x, y)| x.abs_diff(y) > 1024)
++                    }
++                    (Some(_), None) => true,
++                    _ => false,
++                };
++                if !moved {
++                    continue;
++                }
++                if now.is_some() {
++                    let (axes, buttons, hat) = now.unwrap();
++                    let mut caps: JOYCAPSW = unsafe { std::mem::zeroed() };
++                    // SAFETY: a JOYCAPSW of our own.
++                    unsafe { joyGetDevCapsW(id as usize, &mut caps, size_of::<JOYCAPSW>() as u32) };
++                    let pname = caps.szPname;
++                    let (mid, pid) = (caps.wMid, caps.wPid);
++                    let name = String::from_utf16_lossy(&pname).trim_end_matches(char::from(0)).to_owned();
++                    tracing::info!(
++                        "WHEEL_PROBE id={id} name={name:?} vid=0x{:04x} pid=0x{:04x} X={} Y={} Z={} R={} U={} V={} buttons={buttons:#010x} hat={hat}",
++                        mid, pid, axes[0], axes[1], axes[2], axes[3], axes[4], axes[5]
++                    );
++                }
++                state.2[id as usize] = now;
++            }
++            if !on {
++                return PadState::default();
++            }
++        }
++        // On foot the wheel is left out (`wheel_link`).
++        if !in_vehicle() {
++            return PadState::default();
++        }
++        // The joystick: the one asked for, else the first there (looked for
++        // again every 2 s while none answers).
++        let id = match (cfg.id, state.0) {
++            (Some(id), _) => Some(id),
++            (None, Some(id)) => Some(id),
++            (None, None) => {
++                if state.1.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
++                    None
++                } else {
++                    state.1 = Some(Instant::now());
++                    // A Microsoft one (0x045e) is an Xbox pad XInput reads
++                    // already, never the wheel: read as one, its trigger axis
++                    // rests at half (half throttle) and its right stick at
++                    // half (half brake). With no wheel there, there is none.
++                    let vendor = |id: u32| {
++                        let mut caps: JOYCAPSW = unsafe { std::mem::zeroed() };
++                        // SAFETY: a JOYCAPSW of our own.
++                        unsafe { joyGetDevCapsW(id as usize, &mut caps, size_of::<JOYCAPSW>() as u32) };
++                        caps.wMid
++                    };
++                    let found = (0..16u32).find(|&id| poll(id).is_some() && vendor(id) != 0x045e);
++                    if let Some(id) = found {
++                        tracing::info!(id, "steering wheel found");
++                    }
++                    state.0 = found;
++                    found
++                }
++            }
++        };
++        let Some(id) = id else { return PadState::default() };
++        match poll(id) {
++            Some((axes, buttons, hat)) => to_pad(cfg, axes, buttons, hat),
++            None => {
++                if cfg.id.is_none() {
++                    state.0 = None;
++                }
++                PadState::default()
++            }
++        }
++    }
++
++    #[cfg(not(windows))]
++    pub(super) fn read() -> PadState {
++        PadState::default()
++    }
++
++    /// Whether the player sits in a vehicle, as the `wheel_link` plugin sets
++    /// `VICTORY_IN_VEHICLE` (1 or 0) in our environment; without the plugin
++    /// (unset) always. Looked at every 100 ms.
++    pub(super) fn in_vehicle() -> bool {
++        static STATE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
++        let mut state = lock(&STATE);
++        if let Some((at, v)) = *state
++            && at.elapsed() < Duration::from_millis(100)
++        {
++            return v;
++        }
++        let v = std::env::var("VICTORY_IN_VEHICLE").map_or(true, |v| v.trim() != "0");
++        *state = Some((Instant::now(), v));
++        v
++    }
++
++    /// The title's rumble (low and high motor, 0..=65535) for the wheel's
++    /// force feedback.
++    static RUMBLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++    pub(super) fn rumble(low: u16, high: u16) {
++        RUMBLE.store((u32::from(low) << 16) | u32::from(high), Ordering::Relaxed);
++    }
++
++    /// Force-feedback strengths (0-100 each) from the environment:
++    /// `VICTORY_WHEEL_FFB` (on with the wheel; `0` off), `VICTORY_WHEEL_SPRING`
++    /// (centring, 35), `VICTORY_WHEEL_DAMPER` (20), `VICTORY_WHEEL_RUMBLE`
++    /// (the title's rumble as a shake, 60).
++    #[derive(Clone, Copy, Debug, PartialEq)]
++    pub(super) struct Ffb {
++        pub(super) on: bool,
++        pub(super) spring: u32,
++        pub(super) damper: u32,
++        pub(super) rumble: u32,
++        /// `VICTORY_WHEEL_SPRING_FLOOR` (0-100, 0): the share of the centring
++        /// that pulls in full as soon as the wheel leaves the centre; the rest
++        /// grows with the angle. 50: a small turn pulls half of full lock,
++        /// 100: the same at any angle (`VICTORY_WHEEL_SPRING_FLAT=1` is 100).
++        pub(super) floor: u32,
++    }
++
++    pub(super) fn ffb_from(get: impl Fn(&str) -> Option<String>) -> Ffb {
++        let pct = |k: &str, d: u32| get(k).and_then(|v| v.trim().parse::<u32>().ok()).map_or(d, |v| v.min(100));
++        Ffb {
++            on: get("VICTORY_WHEEL_FFB").is_none_or(|v| parse_env_flag(&v)),
++            spring: pct("VICTORY_WHEEL_SPRING", 35),
++            damper: pct("VICTORY_WHEEL_DAMPER", 20),
++            rumble: pct("VICTORY_WHEEL_RUMBLE", 60),
++            floor: if get("VICTORY_WHEEL_SPRING_FLAT").is_some_and(|v| parse_env_flag(&v)) {
++                100
++            } else {
++                pct("VICTORY_WHEEL_SPRING_FLOOR", 0)
++            },
++        }
++    }
++
++    /// The centring split in two springs, in percent: (one that grows with the
++    /// angle, one that pulls in full past the centre).
++    pub(super) fn springs(spring: u32, floor: u32) -> (u32, u32) {
++        let flat = spring * floor / 100;
++        (spring - flat, flat)
++    }
++
++    /// A spring's (coefficient, saturation, dead band), 0..=10000: a flat one
++    /// is at full stiffness and capped at `pct`, so past a hair of centre it
++    /// pulls the same at any angle; a plain one grows with the angle.
++    pub(super) fn condition_values(pct: u32, flat: bool) -> (i32, u32, i32) {
++        if flat {
++            (10_000, pct * 100, 150)
++        } else {
++            ((pct * 100) as i32, 10_000, 0)
++        }
++    }
++
++    /// The shake for the title's two motors: magnitude (0..=10000) and period
++    /// (microseconds): the low motor a slow rumble, the high one a fast buzz.
++    pub(super) fn shake(low: u16, high: u16, gain: u32) -> (u32, u32) {
++        let (l, h) = (u32::from(low), u32::from(high));
++        let level = l.max(h);
++        let magnitude = level * 10_000 / 65_535 * gain / 100;
++        let period = if l >= h { 60_000 } else { 25_000 };
++        (magnitude, period)
++    }
++
++    #[cfg(not(windows))]
++    mod ffb {
++        pub(in super::super) fn start() {}
++    }
++
++    /// The wheel's force feedback through DirectInput, on a thread of its own
++    /// ("victory-ffb"): a centring spring, a damper and the title's rumble as
++    /// a sine shake. The device is opened exclusively (force feedback needs
++    /// it) on the title's window, and opened again when lost.
++    #[cfg(windows)]
++    mod ffb {
++        use super::*;
++        use windows::Win32::Devices::HumanInterfaceDevice::*;
++        use windows::Win32::Foundation::{HINSTANCE, HWND};
++        use windows::core::{GUID, Interface};
++
++        pub(in super::super) fn start() {
++            static STARTED: std::sync::Once = std::sync::Once::new();
++            STARTED.call_once(|| {
++                let cfg = ffb_from(|k| std::env::var(k).ok());
++                tracing::info!(?cfg, "steering wheel force feedback");
++                if !cfg.on {
++                    return;
++                }
++                let _ = std::thread::Builder::new().name("victory-ffb".into()).spawn(move || run(cfg));
++            });
++        }
++
++        /// A spring or damper of `pct` percent of the wheel's force.
++        fn condition(pct: u32, flat: bool) -> DICONDITION {
++            let (k, sat, dead) = condition_values(pct, flat);
++            DICONDITION {
++                lOffset: 0,
++                lPositiveCoefficient: k,
++                lNegativeCoefficient: k,
++                dwPositiveSaturation: sat,
++                dwNegativeSaturation: sat,
++                lDeadBand: dead,
++            }
++        }
++
++        /// The title's top-level window, if it is in front.
++        fn window() -> Option<HWND> {
++            use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++            // SAFETY: plain queries.
++            let hwnd = unsafe { GetForegroundWindow() };
++            let mut pid = 0u32;
++            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
++            (!hwnd.is_null() && pid == std::process::id()).then_some(HWND(hwnd))
++        }
++
++        struct Wheel {
++            device: IDirectInputDevice8W,
++            effects: Vec<IDirectInputEffect>,
++            shake: Option<IDirectInputEffect>,
++        }
++
++        unsafe extern "system" fn found(dev: *mut DIDEVICEINSTANCEW, out: *mut core::ffi::c_void) -> windows::core::BOOL {
++            // SAFETY: DirectInput's instance and our Vec.
++            let (dev, out) = unsafe { (&*dev, &mut *(out as *mut Vec<(GUID, u16, String)>)) };
++            let vendor = (dev.guidProduct.data1 & 0xFFFF) as u16;
++            let name = String::from_utf16_lossy(&dev.tszProductName).trim_end_matches(char::from(0)).to_owned();
++            out.push((dev.guidInstance, vendor, name));
++            true.into() // DIENUM_CONTINUE
++        }
++
++        /// One effect on the X axis.
++        fn effect(device: &IDirectInputDevice8W, kind: &GUID, params: *mut core::ffi::c_void, size: u32) -> windows::core::Result<IDirectInputEffect> {
++            let mut axes = [0u32]; // DIJOFS_X
++            let mut direction = [0i32];
++            let mut eff = DIEFFECT {
++                dwSize: size_of::<DIEFFECT>() as u32,
++                dwFlags: DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS,
++                dwDuration: u32::MAX, // INFINITE
++                dwGain: 10_000,
++                dwTriggerButton: DIEB_NOTRIGGER,
++                cAxes: 1,
++                rgdwAxes: axes.as_mut_ptr(),
++                rglDirection: direction.as_mut_ptr(),
++                cbTypeSpecificParams: size,
++                lpvTypeSpecificParams: params,
++                ..Default::default()
++            };
++            let mut out = None;
++            // SAFETY: a full DIEFFECT whose pointers live through the call.
++            unsafe { device.CreateEffect(kind, &mut eff, &mut out, None)? };
++            out.ok_or_else(windows::core::Error::empty)
++        }
++
++        fn open(cfg: &Ffb, hwnd: HWND) -> windows::core::Result<Wheel> {
++            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
++            // SAFETY: our own module.
++            let hinst = HINSTANCE(unsafe { GetModuleHandleW(std::ptr::null()) });
++            let mut di: *mut core::ffi::c_void = std::ptr::null_mut();
++            // SAFETY: the out pointer is ours; the version DirectInput 8 has.
++            unsafe { DirectInput8Create(hinst, 0x0800, &IDirectInput8W::IID, &mut di, None)? };
++            // SAFETY: DirectInput8Create returned an IDirectInput8W.
++            let di = unsafe { IDirectInput8W::from_raw(di) };
++            let mut list: Vec<(GUID, u16, String)> = Vec::new();
++            // SAFETY: the callback writes into `list` only during the call.
++            unsafe {
++                di.EnumDevices(
++                    DI8DEVCLASS_GAMECTRL,
++                    Some(found),
++                    &mut list as *mut _ as *mut core::ffi::c_void,
++                    DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK,
++                )?
++            };
++            let Some((guid, vendor, name)) = list.iter().find(|d| d.1 != 0x045E).or(list.first()).cloned() else {
++                return Err(windows::core::Error::empty());
++            };
++            let mut device = None;
++            // SAFETY: an attached device's instance.
++            unsafe { di.CreateDevice(&guid, &mut device, None)? };
++            let device = device.ok_or_else(windows::core::Error::empty)?;
++            // A data format of one axis (X): DirectInput wants one before
++            // acquiring; the wheel's state is read elsewhere.
++            let mut objects = [DIOBJECTDATAFORMAT { pguid: &GUID_XAxis, dwOfs: 0, dwType: DIDFT_AXIS | DIDFT_ANYINSTANCE, dwFlags: 0 }];
++            let mut format = DIDATAFORMAT {
++                dwSize: size_of::<DIDATAFORMAT>() as u32,
++                dwObjSize: size_of::<DIOBJECTDATAFORMAT>() as u32,
++                dwFlags: DIDF_ABSAXIS,
++                dwDataSize: 4,
++                dwNumObjs: 1,
++                rgodf: objects.as_mut_ptr(),
++            };
++            let mut auto = DIPROPDWORD {
++                diph: DIPROPHEADER {
++                    dwSize: size_of::<DIPROPDWORD>() as u32,
++                    dwHeaderSize: size_of::<DIPROPHEADER>() as u32,
++                    dwObj: 0,
++                    dwHow: DIPH_DEVICE,
++                },
++                dwData: DIPROPAUTOCENTER_OFF,
++            };
++            // SAFETY: live structures through each call.
++            unsafe {
++                device.SetDataFormat(&mut format)?;
++                device
++                    .SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND)
++                    .or_else(|_| device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | 4 /* DISCL_FOREGROUND */))?;
++                let _ = device.SetProperty(&DIPROP_AUTOCENTER, &mut auto.diph);
++                device.Acquire()?;
++            }
++            let (grow, flat) = springs(cfg.spring, cfg.floor);
++            // Both always made (at 0 they pull nothing), so the menu can raise them.
++            let mut effects = Vec::new();
++            for (kind, pct, is_flat) in [(GUID_Spring, grow, false), (GUID_Spring, flat, true), (GUID_Damper, cfg.damper, false)] {
++                let mut c = condition(pct, is_flat);
++                match effect(&device, &kind, &mut c as *mut _ as *mut _, size_of::<DICONDITION>() as u32) {
++                    Ok(e) => effects.push(e),
++                    Err(e) => tracing::warn!(error = %e, ?kind, "wheel force feedback: effect not made"),
++                }
++            }
++            let mut periodic = DIPERIODIC { dwMagnitude: 0, lOffset: 0, dwPhase: 0, dwPeriod: 60_000 };
++            let shake = effect(&device, &GUID_Sine, &mut periodic as *mut _ as *mut _, size_of::<DIPERIODIC>() as u32).ok();
++            for e in effects.iter().chain(shake.iter()) {
++                // SAFETY: an effect of an acquired device.
++                let _ = unsafe { e.Start(1, 0) };
++            }
++            tracing::info!(name, vendor = format_args!("{vendor:#06x}"), effects = effects.len(), shake = shake.is_some(), "steering wheel force feedback on");
++            Ok(Wheel { device, effects, shake })
++        }
++
++        fn run(mut cfg: Ffb) {
++            let mut wheel: Option<Wheel> = None;
++            let mut applied = (cfg.spring, cfg.damper, cfg.floor);
++            let mut read_at = Instant::now();
++            let mut next_try = Instant::now();
++            let mut last = (u32::MAX, u32::MAX);
++            let mut warned = false;
++            let mut was_driving = true;
++            loop {
++                std::thread::sleep(Duration::from_millis(16));
++                if wheel.is_none() {
++                    if Instant::now() < next_try {
++                        continue;
++                    }
++                    next_try = Instant::now() + Duration::from_secs(3);
++                    let Some(hwnd) = window() else { continue };
++                    match open(&cfg, hwnd) {
++                        Ok(w) => {
++                            wheel = Some(w);
++                            last = (u32::MAX, u32::MAX);
++                            was_driving = true;
++                            applied = (cfg.spring, cfg.damper, cfg.floor);
++                        }
++                        Err(e) => {
++                            if !warned {
++                                tracing::warn!(error = %e, "steering wheel force feedback: no wheel opened (tried again every 3 s)");
++                                warned = true;
++                            }
++                        }
++                    }
++                    continue;
++                }
++                let w = wheel.as_ref().unwrap();
++                // The menu's changes, every 500 ms.
++                if read_at.elapsed() >= Duration::from_millis(500) {
++                    read_at = Instant::now();
++                    let now = ffb_from(|k| std::env::var(k).ok());
++                    if now != cfg {
++                        tracing::info!(?now, "steering wheel force feedback changed");
++                        cfg = now;
++                    }
++                }
++                if (cfg.spring, cfg.damper, cfg.floor) != applied {
++                    let (grow, flat) = springs(cfg.spring, cfg.floor);
++                    for (e, (pct, is_flat)) in w.effects.iter().zip([(grow, false), (flat, true), (cfg.damper, false)]) {
++                        let mut c = condition(pct, is_flat);
++                        let mut eff = DIEFFECT {
++                            dwSize: size_of::<DIEFFECT>() as u32,
++                            cbTypeSpecificParams: size_of::<DICONDITION>() as u32,
++                            lpvTypeSpecificParams: &mut c as *mut _ as *mut _,
++                            ..Default::default()
++                        };
++                        // SAFETY: live parameters through the call.
++                        let _ = unsafe { e.SetParameters(&mut eff, DIEP_TYPESPECIFICPARAMS) };
++                    }
++                    applied = (cfg.spring, cfg.damper, cfg.floor);
++                }
++                // On foot: no force at all, the wheel turns freely.
++                let driving = in_vehicle();
++                if driving != was_driving {
++                    for e in w.effects.iter().chain(w.shake.iter()) {
++                        // SAFETY: effects of our acquired device.
++                        let _ = unsafe { if driving { e.Start(1, 0) } else { e.Stop() } };
++                    }
++                    tracing::info!(driving, "steering wheel force feedback {}", if driving { "on" } else { "off (on foot)" });
++                    was_driving = driving;
++                    last = (u32::MAX, u32::MAX);
++                }
++                if !driving {
++                    continue;
++                }
++                let bits = RUMBLE.load(Ordering::Relaxed);
++                let (magnitude, period) = shake((bits >> 16) as u16, bits as u16, cfg.rumble);
++                let mut lost = false;
++                if let Some(s) = &w.shake
++                    && (magnitude, period) != last
++                {
++                    let mut p = DIPERIODIC { dwMagnitude: magnitude, lOffset: 0, dwPhase: 0, dwPeriod: period };
++                    let mut eff = DIEFFECT {
++                        dwSize: size_of::<DIEFFECT>() as u32,
++                        cbTypeSpecificParams: size_of::<DIPERIODIC>() as u32,
++                        lpvTypeSpecificParams: &mut p as *mut _ as *mut _,
++                        ..Default::default()
++                    };
++                    // SAFETY: live parameters through the call.
++                    match unsafe { s.SetParameters(&mut eff, DIEP_TYPESPECIFICPARAMS) } {
++                        Ok(()) => last = (magnitude, period),
++                        Err(e) if e.code() == DIERR_INPUTLOST || e.code() == DIERR_NOTACQUIRED => lost = true,
++                        Err(_) => {}
++                    }
++                }
++                if lost {
++                    // Taken by another program, or the window lost it: acquire
++                    // again and restart the effects, else open anew.
++                    // SAFETY: our device and effects.
++                    let back = unsafe { w.device.Acquire() }.is_ok();
++                    if back {
++                        for e in w.effects.iter().chain(w.shake.iter()) {
++                            let _ = unsafe { e.Start(1, 0) };
++                        }
++                        last = (u32::MAX, u32::MAX);
++                    } else {
++                        tracing::info!("steering wheel force feedback lost; opening it again");
++                        wheel = None;
++                        next_try = Instant::now() + Duration::from_secs(1);
++                    }
++                }
++            }
++        }
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++
++        #[test]
++        fn wheel_config_and_pad() {
++            let cfg = config_from(|k| match k {
++                "VICTORY_WHEEL_THROTTLE" => Some("R-".into()),
++                "VICTORY_WHEEL_GAIN" => Some("3".into()),
++                "VICTORY_WHEEL_BUTTONS" => Some("1=A, 9=rb, 40=X, 2=zz".into()),
++                _ => None,
++            });
++            assert_eq!(cfg.steer, Some(Axis { index: 0, inverted: false }));
++            assert_eq!(cfg.throttle, Some(Axis { index: 3, inverted: true }));
++            assert_eq!(cfg.buttons, vec![(1, A), (9, RIGHT_SHOULDER)]);
++            // Centred wheel, throttle (inverted R) half down, brake (Z) released, button 9, hat right.
++            let pad = to_pad(&cfg, [32768, 0, 0, 32768, 0, 0], 1 << 8, 9000);
++            assert!(pad.left_x.abs() < 0.001);
++            assert!((pad.right_trigger - 0.5).abs() < 0.01);
++            assert_eq!(pad.left_trigger, 0.0);
++            assert_eq!(pad.buttons, RIGHT_SHOULDER | RIGHT);
++            // A sixth of the way to the right at gain 3 is full lock... no: (1/3*2-1)*3 = -1 left.
++            let left = to_pad(&cfg, [65535 / 6, 0, 0, 65535, 0, 0], 0, 65535);
++            assert_eq!(left.left_x, -1.0);
++            assert_eq!(left.right_trigger, 0.0);
++            assert_eq!(left.buttons, 0);
++            assert_eq!(parse_axis("none"), None);
++            // A small turn starts past the dead zone (0.2 by default).
++            let small = to_pad(&cfg, [32768 + 330, 0, 0, 65535, 0, 0], 0, 65535);
++            assert!(small.left_x > 0.2 && small.left_x < 0.25, "{}", small.left_x);
++            assert!((cfg.anti_dead - 0.2).abs() < 1e-6);
++        }
++
++        #[test]
++        fn wheel_ffb_settings_and_shake() {
++            let f = ffb_from(|k| match k {
++                "VICTORY_WHEEL_SPRING" => Some("150".into()),
++                "VICTORY_WHEEL_RUMBLE" => Some("50".into()),
++                _ => None,
++            });
++            assert_eq!(f, Ffb { on: true, spring: 100, damper: 20, rumble: 50, floor: 0 });
++            assert_eq!(ffb_from(|k| (k == "VICTORY_WHEEL_SPRING_FLOOR").then(|| "50".into())).floor, 50);
++            assert_eq!(springs(40, 50), (20, 20));
++            assert_eq!(springs(40, 0), (40, 0));
++            assert_eq!(springs(40, 100), (0, 40));
++            let flat = condition_values(30, true);
++            assert_eq!((flat.0, flat.1), (10_000, 3_000));
++            assert_eq!(condition_values(30, false), (3_000, 10_000, 0));
++            assert!(!ffb_from(|k| (k == "VICTORY_WHEEL_FFB").then(|| "0".into())).on);
++            assert_eq!(shake(0, 0, 60), (0, 60_000));
++            assert_eq!(shake(65_535, 0, 50), (5_000, 60_000));
++            assert_eq!(shake(1_000, 65_535, 100), (10_000, 25_000));
++        }
++    }
++}
+-- 
+2.54.0.windows.1
+

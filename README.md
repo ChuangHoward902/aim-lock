@@ -13,16 +13,47 @@ Hold a mouse side button and the camera locks onto a target's neck. Let go and i
 - **Silent aim** (`[silent]`). While you shoot, your bullets go into the locked target.
 - **No recoil** (`[recoil]`). Cancels camera shake, sets full accuracy and pulls the view back down after shots.
 
-## Requirements
+## Requirements (read first)
 
-- ReVIctory built with [`patches/revictory-aim-nudge.patch`](patches/revictory-aim-nudge.patch), based on ReVIctory commit `736c5b53a78ac2cbf005cf0fea34e1413a558850`. SHVI has no native that turns the gameplay camera, so the patch lets a plugin add a push to the right stick (env var `VICTORY_AIM_NUDGE`). Without the patch, the plugin logs `no VICTORY_AIM_NUDGE` and does nothing.
-- ScriptHook VI (`shvi_core.dll` and a `shvi\plugins` folder).
+aim_lock does **not** work on a stock VIctory or ReVIctory. Everything below is needed.
+
+| What | Why | Where |
+|---|---|---|
+| Your own copy of the GTA VI Xbox Series build (PE timestamp `1794606036`) | the natives and game code the plugin uses | not included |
+| **ReVIctory with two patches**: `01` adds ScriptHook VI hosted start, `02` adds the aim nudge | stock ReVIctory loads no SHVI plugins, and SHVI has no way to turn the camera | [`patches/`](patches/), or the prebuilt `victory.exe` on the Releases page |
+| ScriptHook VI core (`shvi_core.dll`) and a `shvi\plugins\` folder | loads the plugin | for example [VIctoryTrainer](https://github.com/Keel62155/VIctoryTrainer) |
+| Story mode | | never online |
+
+Which runtime works:
+
+| Runtime | Works? |
+|---|---|
+| ReVIctory + patches 01 and 02 (or the release `victory.exe`) | ✅ |
+| ReVIctory + patch 01 only | ❌ plugin loads, logs `no VICTORY_AIM_NUDGE`, does nothing |
+| Stock ReVIctory, stock VIctory, victory-amd | ❌ no SHVI support, the plugin is never loaded |
+
+Tested on one PC only: AMD Radeon RX 9070 XT, Ryzen 7 7800X3D, 64 GB, Windows 11.
 
 ## Install
 
-1. Apply the patch to ReVIctory and build it: `git apply revictory-aim-nudge.patch`, then `cargo build --release -p victory`. Alternatively, use the patched `victory.exe` from the Releases page.
-2. Copy `aim_lock.asi` into `shvi\plugins`.
-3. Copy `aim_lock.example.ini` there too, renamed to `aim_lock.ini`.
+**Easy way.** Download the zip from Releases. It has the patched `victory.exe`, `aim_lock.asi` and `aim_lock.ini`.
+
+1. Close the game.
+2. Back up your `victory.exe`, then replace it with the one from the zip.
+3. Copy `aim_lock.asi` and `aim_lock.ini` into `shvi\plugins\`.
+4. Start the game. `shvi\shvi.log` should show `aim_lock: ready; hold a mouse side button to lock`.
+
+**From source.** The patches are made against ReVIctory commit `631b2ed` ([ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)):
+
+```
+git clone https://github.com/ReTerryDavis/ReVIctory && cd ReVIctory
+git checkout 631b2ed
+git am  path/to/patches/01-revictory-shvi-hosted-start.patch
+git apply path/to/patches/02-revictory-aim-nudge.patch
+cargo build --release -p victory
+```
+
+Then copy `aim_lock.asi` (see Build) and `aim_lock.example.ini`, renamed `aim_lock.ini`, into `shvi\plugins\`.
 
 ## Settings (`aim_lock.ini`, re-read every ~5 s)
 
@@ -52,4 +83,4 @@ Output: `build-shvi/shvi/plugins/aim_lock.asi`.
 
 ## License
 
-The plugin is MIT. The ReVIctory patch is GPL-3.0-or-later, like ReVIctory.
+The plugin is MIT. The ReVIctory patches in `patches/` are GPL-3.0-or-later, like ReVIctory.
