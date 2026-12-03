@@ -1,0 +1,85 @@
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index bc0faf2..a577f39 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -386,6 +386,54 @@ fn merged(a: PadState, b: PadState) -> PadState {
+     }
+ }
+ 
++/// Right-stick input a plugin in the process adds (aim_lock): two `f32`
++/// (x, y) in one word, and until when (ms of `GetTickCount64`) it holds, so a
++/// plugin that stops writing lets go by itself. Its address is published as
++/// `VICTORY_AIM_NUDGE` (hex) when the input hub starts.
++#[repr(C)]
++pub struct AimNudge {
++    pub xy: std::sync::atomic::AtomicU64,
++    pub until_ms: std::sync::atomic::AtomicU64,
++}
++
++pub static AIM_NUDGE: AimNudge = AimNudge {
++    xy: std::sync::atomic::AtomicU64::new(0),
++    until_ms: std::sync::atomic::AtomicU64::new(0),
++};
++
++fn publish_aim_nudge() {
++    let address = format!("{:X}", std::ptr::from_ref(&AIM_NUDGE) as usize);
++    // SAFETY: set once while the hub starts, before plugins read it.
++    unsafe { std::env::set_var("VICTORY_AIM_NUDGE", address) };
++}
++
++/// `pad` with the plugin's right-stick input added, while it holds.
++fn nudged(mut pad: PadState) -> PadState {
++    use std::sync::atomic::Ordering::Relaxed;
++    let until = AIM_NUDGE.until_ms.load(Relaxed);
++    if until == 0 || tick_ms() > until {
++        return pad;
++    }
++    let xy = AIM_NUDGE.xy.load(Relaxed);
++    let x = f32::from_bits(xy as u32);
++    let y = f32::from_bits((xy >> 32) as u32);
++    if x.is_finite() && y.is_finite() {
++        pad.right_x = (pad.right_x + x).clamp(-1.0, 1.0);
++        pad.right_y = (pad.right_y + y).clamp(-1.0, 1.0);
++    }
++    pad
++}
++
++#[cfg(windows)]
++fn tick_ms() -> u64 {
++    // SAFETY: no arguments, no state.
++    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
++}
++#[cfg(not(windows))]
++fn tick_ms() -> u64 {
++    0
++}
++
+ /// Whether the title sees one pad that is always there, fed by the keyboard
+ /// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
+ /// pad as a device of its own, and the stand-in only while there is none).
+@@ -635,6 +683,7 @@ impl Hub {
+             }),
+             returned: Condvar::new(),
+         }));
++        publish_aim_nudge();
+         // SAFETY: just allocated and never freed; nothing else sees it yet.
+         unsafe {
+             (*hub).object.hub = hub;
+@@ -753,7 +802,7 @@ impl State {
+         let stand_in = merged(fallback(&keys), mouse);
+         let stand_in = merged(stand_in, WHEEL_PAD.with(|w| w.take()));
+         if one_pad {
+-            let pad = pads.into_iter().flatten().fold(stand_in, merged);
++            let pad = nudged(pads.into_iter().flatten().fold(stand_in, merged));
+             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+             return events;
+@@ -762,7 +811,7 @@ impl State {
+         for (slot, pad) in pads.into_iter().enumerate() {
+             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+         }
+-        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
++        let fallback = (!any_pad).then_some(Value::Pad(nudged(stand_in)));
+         self.update(devices, FALLBACK, fallback, now, &mut events);
+         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+         events
