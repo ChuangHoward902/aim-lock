@@ -4,6 +4,29 @@ An experimental aim lock for GTA VI **story mode**, running under [ReVIctory](ht
 
 Hold a mouse side button and the camera locks onto a target's neck. Let go and it stops.
 
+## Quick checklist (for people and AI assistants)
+
+Go through these in order. Each step says how to check it and what to do if it fails. All logs are in `shvi\shvi.log` next to `shvi_core.dll`.
+
+1. **Game build.** You run the GTA VI Xbox Series build with PE timestamp `1794606036`, in story mode.
+   - Not that build: stop. The plugin checks the game code and does nothing on other builds.
+2. **SHVI files.** Some folder has `shvi\shvi_core.dll` and `shvi\plugins\`, and it's **outside** the game folder (for example from [VIctoryTrainer](https://github.com/Keel62155/VIctoryTrainer)).
+   - Missing: install the SHVI core first.
+3. **Runtime with SHVI hosted start.** Your `victory.exe` is ReVIctory with `01-revictory-shvi-hosted-start.patch`, or the prebuilt `victory.exe` from the [aim-lock Releases](https://github.com/ChuangHoward902/aim-lock/releases).
+   - Stock ReVIctory, stock VIctory or victory-amd: SHVI never loads, so replace `victory.exe` (back up the old one) or build with the patch.
+4. **SHVI turned on at launch.** These environment variables are set for `victory.exe` (your launcher may set them for you):
+   - `VICTORY_SCRIPTHOOK=1`
+   - `VICTORY_SCRIPTHOOK_DIR=<the folder from step 2>`. It defaults to `..\scripthook` next to `victory.exe`.
+   - Check: the console prints `ScriptHook VI accepted hosted startup`, and `shvi\shvi.log` gets written.
+   - If it says `ScriptHook VI skipped: unsupported title timestamp`, see step 1. If it says `must be outside the game folder`, move the SHVI folder.
+5. **Aim nudge.** Your `victory.exe` also has `02-revictory-aim-nudge.patch`. The release `victory.exe` has both patches.
+   - Check: `shvi\shvi.log` must **not** contain `no VICTORY_AIM_NUDGE`. If it does, you need patch 02.
+6. **Plugin installed.** `aim_lock.asi` and `aim_lock.ini` are in `shvi\plugins\`.
+   - Check: `shvi\shvi.log` has `plugin aim_lock.asi: load returned 0` and `aim_lock: ready; hold a mouse side button to lock`.
+7. **In game.** Hold a mouse side button with someone on screen. The log shows `aim_lock: target at ... m`.
+   - The view turns the wrong way left/right: set `[lock] invert_x=1` in `aim_lock.ini`. Up/down is learned automatically.
+   - Nobody gets locked: check `line_of_sight` (cover), `aim_downed` (wounded people) and `max_distance`.
+
 ## Features
 
 - **Lock while held.** Works whether or not you're aiming, so aiming with right click lands on the target straight away.
