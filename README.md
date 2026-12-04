@@ -2,6 +2,8 @@
 
 An experimental aim lock for GTA VI **story mode**, running under [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) with ScriptHook VI (SHVI).
 
+> **⬇️ Download:** **[GTA6-Trainer.zip](https://github.com/ChuangHoward902/aim-lock/releases/latest)**: the patched `victory.exe`, `aim_lock` and the ESP plugin. Looking for FOV or the steering wheel? That's [GTA6-FOV-Wheel.zip](https://github.com/ChuangHoward902/gta6-fov-wheel/releases/latest).
+
 Hold a mouse side button and the camera locks onto a target's neck. Let go and it stops.
 
 ## Quick checklist (for people and AI assistants)
