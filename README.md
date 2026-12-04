@@ -59,7 +59,7 @@ Tested on one PC only: AMD Radeon RX 9070 XT, Ryzen 7 7800X3D, 64 GB, Windows 11
 
 ## Install
 
-**Easy way.** Download the zip from Releases. It has the patched `victory.exe`, `aim_lock.asi` and `aim_lock.ini`.
+**Easy way.** Download `GTA6-Trainer.zip` from [Releases](https://github.com/ChuangHoward902/aim-lock/releases). It has the patched `victory.exe`, `aim_lock.asi` and `aim_lock.ini`, plus an ESP plugin (`esp.asi`, Page Up menu).
 
 1. Close the game.
 2. Back up your `victory.exe`, then replace it with the one from the zip.
